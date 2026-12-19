@@ -1,0 +1,16 @@
+# Dados gerados pelo honeypot (contêm IPs e credenciais capturadas)
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.csv
+
+# Segredos e configuração local
+.env
+*.env
+override.conf
+
+# Python
+__pycache__/
+*.pyc
+*.bak

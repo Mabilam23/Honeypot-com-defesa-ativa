@@ -1,0 +1,18 @@
+[Unit]
+Description=Dashboard web do Honeypot
+After=network.target honeypot.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/mabila-honeypot
+ExecStart=/usr/bin/python3 /home/mabila-honeypot/dashboard.py
+Restart=always
+RestartSec=3
+# Palavra-passe do painel (opcional, recomendada):
+#   sudo systemctl edit honeypot-dashboard
+#   [Service]
+#   Environment=DASH_PASS=escolhe-uma-password
+
+[Install]
+WantedBy=multi-user.target

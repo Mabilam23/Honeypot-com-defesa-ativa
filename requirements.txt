@@ -1,0 +1,2 @@
+# Só o dashboard precisa de Flask. No Ubuntu: sudo apt install python3-flask
+Flask>=2.0

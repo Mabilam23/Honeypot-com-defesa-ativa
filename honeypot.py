@@ -1,24 +1,55 @@
-import socket
-import time
-import sqlite3
-import urllib.request
-import urllib.parse
+import ipaddress
 import json
+import os
+import socket
+import sqlite3
 import subprocess
+import sys
 import threading
+import time
+import urllib.parse
+import urllib.request
+from contextlib import closing
 from datetime import datetime
 
-# CONFIGURAÇÕES
-DISCORD_URL = "URL_DO_DISCORD"
-DB_PATH = "/home/mabila-honeypot/honeypot.db"
-LOG_PATH = "/home/mabila-honeypot/intrusoes.log"
+########### CONFIGURAÇÃO
+# Webhook do Discord: cola aqui o URL ou define a variável DISCORD_URL no serviço systemd
+DISCORD_URL = os.environ.get("DISCORD_URL", "COLE_AQUI_O_WEBHOOK_DO_DISCORD")
+DB_PATH = os.environ.get("HONEYPOT_DB", "/home/mabila-honeypot/honeypot.db")
+LOG_PATH = os.environ.get("HONEYPOT_LOG", "/home/mabila-honeypot/intrusoes.log")
 
-# Página falsa de login servida na porta 80 (HTTP)
-HTML_LOGIN_FALSO = """HTTP/1.1 200 OK\r
-Server: Apache/2.4.41 (Ubuntu)\r
-Content-Type: text/html; charset=utf-8\r
-Connection: close\r\n\r
-<!DOCTYPE html>
+# Política de defesa ativa: o IP é banido ao atingir N eventos dentro da janela.
+# (1 = bloqueio imediato, como na versão anterior)
+TENTATIVAS_ATE_BAN = 3
+JANELA_SEGUNDOS = 60
+
+COOLDOWN_DISCORD = 30   # segundos mínimos entre alertas "normais" do mesmo IP
+TIMEOUT_LIGACAO = 10    # segundos sem dados antes de largar uma ligação
+
+# IPs que NUNCA são banidos: o próprio servidor, o teu PC (anfitrião) e o gateway da rede NAT.
+# Confirma com `ip route` e `ip a` no Ubuntu. NÃO ponhas aqui o Kali (é o atacante).
+IPS_PERMITIDOS = {"127.0.0.1", "192.168.164.1", "192.168.164.2", "192.168.164.130"}
+
+############ ESTADO PARTILHADO
+_lock = threading.Lock()
+_lock_log = threading.Lock()
+_tentativas = {}        # ip -> [timestamps]
+_ultimo_alerta = {}     # ip -> timestamp
+
+
+def log(msg):
+    # flush=True para aparecer logo no `journalctl -u honeypot -f`
+    print(msg, flush=True)
+
+
+def limpar(texto, limite=200):
+    """Remove caracteres de controlo (evita 'log injection') e limita o tamanho."""
+    texto = str(texto)[:limite]
+    return "".join(c if c.isprintable() else "?" for c in texto)
+
+
+################ PÁGINA FALSA (HTTP) 
+PAGINA_LOGIN = """<!DOCTYPE html>
 <html lang="pt">
 <head>
     <meta charset="UTF-8">
@@ -30,11 +61,13 @@ Connection: close\r\n\r
         input { width: 100%; padding: 10px; margin: 8px 0; border: 1px solid #334155; border-radius: 4px; background: #1e293b; color: white; box-sizing: border-box; }
         button { width: 100%; padding: 10px; background: #0284c7; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; }
         button:hover { background: #0369a1; }
+        .erro { color: #f87171; text-align: center; font-size: 14px; }
     </style>
 </head>
 <body>
     <div class="box">
         <h2>Admin Portal v2.4</h2>
+        <!--ERRO-->
         <form method="POST" action="/login">
             <input type="text" name="username" placeholder="Utilizador" required>
             <input type="password" name="password" placeholder="Palavra-passe" required>
@@ -45,9 +78,33 @@ Connection: close\r\n\r
 </html>
 """
 
-# BASE DE DADOS - SQLITE)
+
+def resposta_http(codigo, estado, corpo, tipo="text/html; charset=utf-8"):
+    corpo_b = corpo.encode("utf-8")
+    cabecalho = (
+        "HTTP/1.1 %d %s\r\n"
+        "Server: Apache/2.4.41 (Ubuntu)\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n\r\n" % (codigo, estado, tipo, len(corpo_b))
+    ).encode("utf-8")
+    return cabecalho + corpo_b
+
+
+################ BASE DE DADOS (SQLITE) 
+def executar(sql, params=()):
+    """Executa uma instrução, faz commit e FECHA a ligação."""
+    with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn:
+        with conn:
+            return conn.execute(sql, params).rowcount
+
+
 def inicializar_bd():
-    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+    pasta = os.path.dirname(DB_PATH)
+    if pasta:
+        os.makedirs(pasta, exist_ok=True)
+    with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")  # o dashboard lê enquanto o honeypot escreve
         conn.execute("""
             CREATE TABLE IF NOT EXISTS intrusoes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,144 +118,291 @@ def inicializar_bd():
         """)
         conn.commit()
 
-def registar_evento(ip_atacante, porta, servico, credenciais="-", estado="Banido"):
+
+def registar_evento(ip, porta, servico, detalhe="-", estado="Monitorizado"):
     data_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_PATH, timeout=10) as conn:
-        conn.execute(
-            "INSERT INTO intrusoes (data_hora, ip_atacante, porta, servico, credenciais, estado) VALUES (?, ?, ?, ?, ?, ?)",
-            (data_hora, ip_atacante, porta, servico, credenciais, estado)
+    detalhe = limpar(detalhe)
+    try:
+        executar(
+            "INSERT INTO intrusoes (data_hora, ip_atacante, porta, servico, credenciais, estado) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (data_hora, ip, porta, servico, detalhe, estado),
         )
-        conn.commit()
+    except sqlite3.Error as e:
+        log("[-] Erro SQLite: %s" % e)
 
-    linha_log = f"[{data_hora}] [!] {servico} (Porta {porta}) | IP: {ip_atacante} | Credenciais: {credenciais} | Estado: {estado}"
-    print(linha_log)
-    with open(LOG_PATH, "a") as f:
-        f.write(linha_log + "\n")
+    linha = "[%s] [!] %s (Porta %d) | IP: %s | Detalhe: %s | Estado: %s" % (
+        data_hora, servico, porta, ip, detalhe, estado)
+    log(linha)
+    try:
+        with _lock_log:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(linha + "\n")
+    except OSError as e:
+        log("[-] Erro a escrever o log: %s" % e)
 
-# ALERTAS DISCORD 
-def disparar_alertas(ip_atacante, porta, servico, credenciais="-"):
-    extra = f"\n🔑 **Credenciais Capturadas:** `{credenciais}`" if credenciais != "-" else ""
-    mensagem_discord = (
-        f"🚨 **ALERTA DE INTRUSÃO (HONEYPOT)** 🚨\n"
-        f"**Alvo:** Porta {porta} ({servico})\n"
-        f"**IP do Atacante:** `{ip_atacante}`{extra}\n"
-        f"🛡️ **Ação:** IP banido na Firewall!"
+
+################## DEFESA ATIVA (IPTABLES) 
+def banir_ip(ip):
+    """
+    Devolve 'novo' (regra criada agora), 'existia' (já estava bloqueado) ou None (não bloqueou).
+    Usa -I (topo da cadeia) para a regra ter prioridade sobre eventuais ACCEPT anteriores.
+    """
+    if ip in IPS_PERMITIDOS:
+        return None
+    try:
+        ipaddress.ip_address(ip)
+        check = subprocess.run(["iptables", "-C", "INPUT", "-s", ip, "-j", "DROP"], capture_output=True)
+        if check.returncode == 0:
+            return "existia"
+        subprocess.run(["iptables", "-I", "INPUT", "1", "-s", ip, "-j", "DROP"],
+                       check=True, capture_output=True)
+        log("[🛡️] Defesa Ativa: IP %s bloqueado pelo iptables!" % ip)
+        return "novo"
+    except Exception as e:
+        log("[-] Erro no iptables: %s" % e)
+        return None
+
+
+def restaurar_bloqueios():
+    """As regras do iptables perdem-se no reboot; volta a aplicar os bans que a BD ainda dá como ativos."""
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn:
+            ips = [r[0] for r in conn.execute(
+                "SELECT DISTINCT ip_atacante FROM intrusoes WHERE estado = 'Banido'")]
+    except sqlite3.Error:
+        return
+    for ip in ips:
+        banir_ip(ip)
+    if ips:
+        log("[*] %d bloqueio(s) restaurado(s) a partir da base de dados." % len(ips))
+
+
+def registar_tentativa(ip):
+    agora = time.time()
+    with _lock:
+        lista = [t for t in _tentativas.get(ip, []) if agora - t < JANELA_SEGUNDOS]
+        lista.append(agora)
+        _tentativas[ip] = lista
+        return len(lista)
+
+
+############## ALERTAS DISCORD 
+def enviar_discord(texto):
+    if not DISCORD_URL.startswith("https://"):
+        return  # webhook ainda não configurado
+    corpo = json.dumps({"content": texto[:1900], "allowed_mentions": {"parse": []}}).encode("utf-8")
+    req = urllib.request.Request(
+        DISCORD_URL, data=corpo, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
     )
     try:
-        if "COLE_AQUI" not in DISCORD_URL:
-            req = urllib.request.Request(DISCORD_URL, method="POST")
-            req.add_header("Content-Type", "application/json")
-            req.add_header("User-Agent", "Mozilla/5.0")
-            urllib.request.urlopen(req, data=json.dumps({"content": mensagem_discord}).encode("utf-8"), timeout=5)
+        urllib.request.urlopen(req, timeout=5)
     except Exception as e:
-        print(f"[-] Falha ao enviar para Discord: {e}")
+        log("[-] Falha ao enviar para o Discord: %s" % e)
 
-# DEFESA ATIVA - FIREWALL
-def banir_ip(ip_atacante):
+
+def alertar(ip, porta, servico, detalhe, banido, ban_novo):
+    agora = time.time()
+    with _lock:
+        # Ban novo passa sempre; o resto respeita o cooldown (evita spam/rate-limit do Discord)
+        if not ban_novo and agora - _ultimo_alerta.get(ip, 0) < COOLDOWN_DISCORD:
+            return
+        _ultimo_alerta[ip] = agora
+    extra = ""
+    if detalhe not in ("-", ""):
+        extra = "\n🔑 **Credenciais / Detalhe:** `%s`" % limpar(detalhe).replace("`", "'")
+    acao = "🛡️ **Ação:** IP banido na firewall!" if banido else "👁️ **Ação:** em monitorização"
+    enviar_discord(
+        "🚨 **ALERTA DE INTRUSÃO (HONEYPOT)** 🚨\n"
+        "**Alvo:** Porta %d (%s)\n"
+        "**IP do Atacante:** `%s`%s\n%s" % (porta, servico, ip, extra, acao)
+    )
+
+
+########### PIPELINE DE UM EVENTO 
+def processar_evento(ip, porta, servico, detalhe="-", conta_tentativa=True, com_alerta=True):
+    """Regista -> decide ban -> alerta. É o único ponto de entrada dos handlers."""
+    if ip in IPS_PERMITIDOS:
+        registar_evento(ip, porta, servico, detalhe, "Permitido")
+        return
+
+    registar_evento(ip, porta, servico, detalhe, "Monitorizado")
+
+    resultado = None
+    if conta_tentativa and registar_tentativa(ip) >= TENTATIVAS_ATE_BAN:
+        resultado = banir_ip(ip)
+        if resultado:
+            executar("UPDATE intrusoes SET estado = 'Banido' "
+                     "WHERE ip_atacante = ? AND estado = 'Monitorizado'", (ip,))
+
+    if com_alerta or resultado:
+        alertar(ip, porta, servico, detalhe, banido=bool(resultado), ban_novo=(resultado == "novo"))
+
+
+################## HANDLERS POR SERVIÇO 
+def tratar_ssh(cliente, ip):
+    banner_cliente = ""
     try:
-        # Verifica se a regra já existe antes de adicionar
-        check = subprocess.run(["iptables", "-C", "INPUT", "-s", ip_atacante, "-j", "DROP"], capture_output=True)
-        if check.returncode != 0:
-            subprocess.run(["iptables", "-A", "INPUT", "-s", ip_atacante, "-j", "DROP"], check=True)
-            print(f"[🛡️] Defesa Ativa: IP {ip_atacante} bloqueado pelo Iptables!")
-    except Exception as e:
-        print(f"[-] Erro no Iptables: {e}")
+        cliente.sendall(b"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.1\r\n")
+        cliente.settimeout(3)
+        banner_cliente = cliente.recv(256).decode("utf-8", errors="ignore").strip().split("\n")[0]
+    except (socket.timeout, OSError):
+        pass
+    # O banner do cliente (ex.: libssh de uma ferramenta de brute-force) é útil para análise
+    detalhe = "Cliente: %s" % banner_cliente if banner_cliente else "Ligação sem banner (scan)"
+    processar_evento(ip, 22, "SSH", detalhe)
 
-# HANDLERS POR SERVIÇO 
-def tratar_ssh(cliente, ip_atacante):
-    cliente.send(b"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.1\r\n")
-    registar_evento(ip_atacante, 22, "SSH", "-", "Banido")
-    disparar_alertas(ip_atacante, 22, "SSH")
-    banir_ip(ip_atacante)
-    time.sleep(0.5)
-    cliente.close()
 
-def tratar_ftp(cliente, ip_atacante):
-    cliente.settimeout(5)
-    cliente.send(b"220 (vsFTPd 3.0.3)\r\n")
-    utilizador, password = None, None
-
+def tratar_ftp(cliente, ip):
+    registou = False
+    tentativas = 0
+    utilizador = None
     try:
-        for _ in range(4):
-            dados = cliente.recv(1024).decode("utf-8", errors="ignore").strip()
-            if not dados:
+        cliente.sendall(b"220 (vsFTPd 3.0.3)\r\n")
+        leitor = cliente.makefile("rb")
+        for _ in range(20):
+            linha = leitor.readline(512)
+            if not linha:
                 break
-            if dados.upper().startswith("USER "):
-                utilizador = dados[5:].strip()
-                cliente.send(b"331 Please specify the password.\r\n")
-            elif dados.upper().startswith("PASS "):
-                password = dados[5:].strip()
-                cliente.send(b"530 Login incorrect.\r\n")
+            texto = linha.decode("utf-8", errors="ignore").strip()
+            comando, _, argumento = texto.partition(" ")
+            comando = comando.upper()
+
+            if comando == "USER":
+                utilizador = argumento
+                cliente.sendall(b"331 Please specify the password.\r\n")
+            elif comando == "PASS":
+                processar_evento(ip, 21, "FTP", "%s:%s" % (utilizador or "?", argumento))
+                registou = True
+                tentativas += 1
+                utilizador = None
+                cliente.sendall(b"530 Login incorrect.\r\n")
+                if tentativas >= 3:   # como um vsFTPd real: 3 tentativas por ligação
+                    break
+            elif comando == "SYST":
+                cliente.sendall(b"215 UNIX Type: L8\r\n")
+            elif comando == "QUIT":
+                cliente.sendall(b"221 Goodbye.\r\n")
                 break
             else:
-                cliente.send(b"500 Unknown command.\r\n")
-    except socket.timeout:
-        pass
-    except Exception:
-        pass
-
-    credenciais = f"{utilizador}:{password}" if (utilizador or password) else "Reconhecimento / Scan"
-    registar_evento(ip_atacante, 21, "FTP", credenciais, "Banido")
-    disparar_alertas(ip_atacante, 21, "FTP", credenciais)
-    banir_ip(ip_atacante)
-    cliente.close()
-
-def tratar_http(cliente, ip_atacante):
-    cliente.settimeout(5)
-    try:
-        pedido = cliente.recv(4096).decode("utf-8", errors="ignore")
-        if pedido.startswith("POST"):
-            corpo = pedido.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in pedido else ""
-            params = urllib.parse.parse_qs(corpo)
-            user = params.get("username", ["?"])[0]
-            pwd = params.get("password", ["?"])[0]
-            credenciais = f"{user}:{pwd}"
-
-            resposta = "HTTP/1.1 401 Unauthorized\r\nServer: Apache/2.4.41 (Ubuntu)\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAcesso Negado."
-            cliente.send(resposta.encode("utf-8"))
-            registar_evento(ip_atacante, 80, "HTTP (Login)", credenciais, "Banido")
-            disparar_alertas(ip_atacante, 80, "HTTP (Login)", credenciais)
-            banir_ip(ip_atacante)
-        else:
-            # No GET servimos a página falsa para atrair o atacante a submeter credenciais
-            cliente.send(HTML_LOGIN_FALSO.encode("utf-8"))
-            registar_evento(ip_atacante, 80, "HTTP (Visita)", "Acesso ao Portal Falso", "Monitorizado")
-    except Exception:
+                cliente.sendall(b"530 Please login with USER and PASS.\r\n")
+    except (socket.timeout, OSError):
         pass
     finally:
-        cliente.close()
+        if not registou:
+            processar_evento(ip, 21, "FTP", "Reconhecimento / Scan")
 
-# MOTOR MULTI-PORTA 
+
+def ler_pedido_http(cliente):
+    """Lê cabeçalhos + corpo completo (o POST pode chegar em vários pacotes)."""
+    dados = b""
+    while b"\r\n\r\n" not in dados and len(dados) < 16384:
+        bloco = cliente.recv(4096)
+        if not bloco:
+            break
+        dados += bloco
+    cabecalho, _, corpo = dados.partition(b"\r\n\r\n")
+    linhas = cabecalho.decode("iso-8859-1").split("\r\n")
+    partes = linhas[0].split(" ")
+    metodo = partes[0].upper() if partes[0] else ""
+    caminho = partes[1] if len(partes) > 1 else "/"
+
+    tamanho = 0
+    for linha in linhas[1:]:
+        if linha.lower().startswith("content-length:"):
+            try:
+                tamanho = min(int(linha.split(":", 1)[1].strip()), 8192)
+            except ValueError:
+                pass
+    while len(corpo) < tamanho:
+        bloco = cliente.recv(4096)
+        if not bloco:
+            break
+        corpo += bloco
+    return metodo, caminho, corpo.decode("utf-8", errors="ignore")
+
+
+def tratar_http(cliente, ip):
+    try:
+        metodo, caminho, corpo = ler_pedido_http(cliente)
+    except (socket.timeout, OSError):
+        metodo, caminho, corpo = "", "/", ""
+
+    if not metodo:
+        processar_evento(ip, 80, "HTTP (Scan)", "Ligação sem pedido HTTP")
+        return
+
+    if metodo == "POST":
+        params = urllib.parse.parse_qs(corpo)
+        user = params.get("username", ["?"])[0]
+        pwd = params.get("password", ["?"])[0]
+        processar_evento(ip, 80, "HTTP (Login)", "%s:%s" % (user, pwd))
+        pagina = PAGINA_LOGIN.replace("<!--ERRO-->", '<p class="erro">Credenciais inválidas.</p>')
+        cliente.sendall(resposta_http(401, "Unauthorized", pagina))
+    elif metodo == "GET" and caminho.split("?")[0] in ("/", "/index.html", "/login"):
+        processar_evento(ip, 80, "HTTP (Visita)", "Acesso ao Portal Falso",
+                         conta_tentativa=False, com_alerta=False)
+        cliente.sendall(resposta_http(200, "OK", PAGINA_LOGIN))
+    else:
+        if caminho != "/favicon.ico":  # ruído dos browsers
+            processar_evento(ip, 80, "HTTP (Scan)", "%s %s" % (metodo, caminho))
+        cliente.sendall(resposta_http(404, "Not Found", "<h1>404 Not Found</h1>"))
+
+
+####################### MOTOR MULTI-PORTA 
+def executar_handler(handler, cliente, ip):
+    try:
+        cliente.settimeout(TIMEOUT_LIGACAO)
+        handler(cliente, ip)
+    except Exception as e:
+        log("[-] Erro no handler %s (%s): %s" % (handler.__name__, ip, e))
+    finally:
+        try:
+            cliente.close()
+        except OSError:
+            pass
+
+
 def iniciar_servidor(porta, servico, handler):
     servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         servidor.bind(("0.0.0.0", porta))
-        servidor.listen(10)
-        print(f"[*] Honeypot {servico} ativo na porta {porta}...")
-    except Exception as e:
-        print(f"[-] Erro ao iniciar {servico} na porta {porta}: {e}")
+        servidor.listen(50)
+        log("[*] Honeypot %s ativo na porta %d..." % (servico, porta))
+    except OSError as e:
+        log("[-] Erro ao iniciar %s na porta %d: %s "
+            "(se for 'Address already in use', há outro serviço nessa porta, ex.: o sshd real na 22)"
+            % (servico, porta, e))
         return
 
     while True:
         try:
             cliente, endereco = servidor.accept()
-            t = threading.Thread(target=handler, args=(cliente, endereco[0]))
-            t.daemon = True
-            t.start()
-        except Exception:
-            pass
+        except OSError:
+            time.sleep(0.1)
+            continue
+        t = threading.Thread(target=executar_handler, args=(handler, cliente, endereco[0]))
+        t.daemon = True
+        t.start()
 
-if __name__ == "__main__":
+
+def main():
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        sys.exit("[-] Executa como root (sudo): é preciso para as portas 21/22/80 e para o iptables.")
+
     inicializar_bd()
-    print("[*] A iniciar Honeypot Multi-Superfície (Média Interação + SQLite)...")
+    restaurar_bloqueios()
+    log("[*] A iniciar Honeypot Multi-Superfície (Média Interação + SQLite)...")
+    if not DISCORD_URL.startswith("https://"):
+        log("[!] Webhook do Discord não configurado: os alertas ficam só no log/dashboard.")
 
     servicos = [
         (22, "SSH", tratar_ssh),
         (21, "FTP", tratar_ftp),
         (80, "HTTP", tratar_http),
     ]
-
     for porta, nome, funcao in servicos:
         t = threading.Thread(target=iniciar_servidor, args=(porta, nome, funcao))
         t.daemon = True
@@ -206,3 +410,7 @@ if __name__ == "__main__":
 
     while True:
         time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()
